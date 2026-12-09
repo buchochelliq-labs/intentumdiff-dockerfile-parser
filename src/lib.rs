@@ -305,6 +305,31 @@ export!(DockerfileParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        DockerfileParser::process(source.to_string(), "dockerfile".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        DockerfileParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("Dockerfile", "", "dockerfile"),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "dockerfile",
+        language_ids: ["dockerfile"],
+        samples: [
+            &DockerfileParser::example("dockerfile".to_string()).old,
+            &DockerfileParser::example("dockerfile".to_string()).new,
+        ],
+        exported_grammar_id: DockerfileParser::grammar_id,
+        exported_language_ids: DockerfileParser::language_ids,
+    }
     use crate::exports::intentdiff::plugin::parser::Guest;
     use intentumdiff_plugin_sdk::testing as t;
 
