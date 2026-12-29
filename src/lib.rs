@@ -229,8 +229,68 @@ fn normalize_line_terminators(source: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// The source without the white space at the ends of its lines. Docker leaves it out, also after
+/// the `\\` that continues a line, and the grammar cannot read it there or after an argument. The
+/// text of a heredoc is kept as it is. No column of what is left changes.
+fn without_trailing_space(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    // The heredocs that are open, the first one first.
+    let mut heredocs: std::collections::VecDeque<(bool, String)> = Default::default();
+    let mut at = 0;
+    for line in source.split_inclusive('\n') {
+        at += line.len();
+        if let Some(open) = heredocs.front() {
+            if ends_heredoc(line, open) {
+                heredocs.pop_front();
+            }
+            out.push_str(line);
+            continue;
+        }
+        let text = line.strip_suffix('\n').unwrap_or(line);
+        let kept = text.trim_end_matches([' ', '\t']);
+        if !kept.trim_start().starts_with('#') {
+            // A shift, as in `$((1 << 2))`, has no line that ends it.
+            let is_open = |heredoc: &(bool, String)| source[at..].split_inclusive('\n').any(|line| ends_heredoc(line, heredoc));
+            heredocs.extend(heredoc_markers(kept).into_iter().filter(is_open));
+        }
+        out.push_str(kept);
+        out.push_str(&line[text.len()..]);
+    }
+    out
+}
+
+/// The heredocs that a line opens, read as the grammar's scanner does: whether each lets its end
+/// be indented (`<<-`), and the word that ends it. `<<<` opens none.
+fn heredoc_markers(line: &str) -> Vec<(bool, String)> {
+    let mut found = Vec::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("<<") {
+        rest = &rest[at + 2..];
+        if rest.starts_with('<') {
+            rest = rest.trim_start_matches('<');
+            continue;
+        }
+        let indented = rest.starts_with('-');
+        let mut marker = rest.strip_prefix('-').unwrap_or(rest).chars().peekable();
+        let quote = marker.next_if(|c| matches!(c, '"' | '\''));
+        let mut word = String::new();
+        while let Some(c) = marker.next_if(|c| quote.map_or(!c.is_whitespace(), |quote| *c != quote)) {
+            word.extend(if c == '\\' { marker.next() } else { Some(c) });
+        }
+        if !word.is_empty() {
+            found.push((indented, word));
+        }
+    }
+    found
+}
+
+fn ends_heredoc(line: &str, (indented, word): &(bool, String)) -> bool {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    (if *indented { line.trim_start() } else { line }) == word
+}
+
 fn process_impl(source: &str) -> String {
-    let source = normalize_line_terminators(source);
+    let source = without_trailing_space(&normalize_line_terminators(source));
     let source: &str = &source;
     let mut parser = tree_sitter::Parser::new();
     let lang = tree_sitter_dockerfile::LANGUAGE.into();
@@ -568,5 +628,26 @@ mod tests {
         assert_eq!(run["position"]["start_line"], 1);
         // "RUN echo hé" is 12 UTF-8 bytes; the span ends before the CR.
         assert_eq!(run["position"]["end_col"], 12);
+    }
+
+    #[test]
+    fn white_space_at_the_end_of_a_line_changes_nothing() {
+        let source = "FROM a\nRUN x && \\\n  y\nCOPY a b\nCMD [\"x\"]\n";
+        let spaced = source.replace('\n', " \t\n");
+        assert_eq!(tree(source), tree(&spaced));
+        assert!(!process_impl(&spaced).contains("\"error\""));
+        // The text of a heredoc is content.
+        for (heredoc, spaced) in [
+            ("RUN <<EOF\na\nEOF\nRUN b\n", "RUN <<EOF \na \nEOF\nRUN b \n"),
+            // An indented word ends only a `<<-`.
+            ("RUN <<EOF\n EOF\na\nEOF\nRUN b\n", "RUN <<EOF\n EOF\na \nEOF\nRUN b \n"),
+            ("RUN <<-EOF\na\n\tEOF\nRUN b\n", "RUN <<-EOF\na \n\tEOF\nRUN b \n"),
+            ("RUN <<123\na\n123\nRUN b\n", "RUN <<123\na \n123\nRUN b \n"),
+            ("RUN <<\"a b\" <<c\\ d-1\na\na b\na\nc d-1\nRUN b\n", "RUN <<\"a b\" <<c\\ d-1\na \na b\na \nc d-1\nRUN b \n"),
+        ] {
+            let kept = heredoc.replace("\na\n", "\na \n");
+            assert_eq!(without_trailing_space(spaced), kept, "{heredoc}");
+        }
+        assert_eq!(without_trailing_space("RUN echo $((1 << 2)) \nRUN a <<< b \n"), "RUN echo $((1 << 2))\nRUN a <<< b\n");
     }
 }
