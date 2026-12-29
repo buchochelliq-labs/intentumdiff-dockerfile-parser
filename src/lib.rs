@@ -229,8 +229,38 @@ fn normalize_line_terminators(source: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// The source without the white space at the ends of its lines. Docker leaves it out, also after
+/// the `\\` that continues a line, and the grammar cannot read it there or after an argument. The
+/// text of a heredoc is kept as it is. No column of what is left changes.
+fn without_trailing_space(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    // The words that end the heredocs that are open, the first one first.
+    let mut heredocs: std::collections::VecDeque<String> = Default::default();
+    for line in source.split_inclusive('\n') {
+        if let Some(end) = heredocs.front() {
+            if line.trim() == end {
+                heredocs.pop_front();
+            }
+            out.push_str(line);
+            continue;
+        }
+        let text = line.strip_suffix('\n').unwrap_or(line);
+        let kept = text.trim_end_matches([' ', '\t']);
+        for (at, _) in kept.match_indices("<<") {
+            let word = kept[at + 2..].trim_start_matches('-').trim_start_matches(['"', '\'']);
+            let word = &word[..word.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(word.len())];
+            if word.starts_with(|c: char| c.is_alphabetic() || c == '_') && !kept.trim_start().starts_with('#') {
+                heredocs.push_back(word.to_string());
+            }
+        }
+        out.push_str(kept);
+        out.push_str(&line[text.len()..]);
+    }
+    out
+}
+
 fn process_impl(source: &str) -> String {
-    let source = normalize_line_terminators(source);
+    let source = without_trailing_space(&normalize_line_terminators(source));
     let source: &str = &source;
     let mut parser = tree_sitter::Parser::new();
     let lang = tree_sitter_dockerfile::LANGUAGE.into();
@@ -568,5 +598,16 @@ mod tests {
         assert_eq!(run["position"]["start_line"], 1);
         // "RUN echo hé" is 12 UTF-8 bytes; the span ends before the CR.
         assert_eq!(run["position"]["end_col"], 12);
+    }
+
+    #[test]
+    fn white_space_at_the_end_of_a_line_changes_nothing() {
+        let source = "FROM a\nRUN x && \\\n  y\nCOPY a b\nCMD [\"x\"]\n";
+        let spaced = source.replace('\n', " \t\n");
+        assert_eq!(tree(source), tree(&spaced));
+        assert!(!process_impl(&spaced).contains("\"error\""));
+        // The text of a heredoc is content.
+        let heredoc = "RUN <<EOF\na\nEOF\nRUN b\n";
+        assert_eq!(without_trailing_space(&heredoc.replace("a\n", "a \n").replace("b\n", "b \n")), heredoc.replace("a\n", "a \n"));
     }
 }
